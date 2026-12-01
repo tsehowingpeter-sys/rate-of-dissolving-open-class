@@ -3517,7 +3517,7 @@ ${JSON.stringify(summaryData, null, 2)}
                         if (!Array.isArray(data[key].votes)) data[key].votes = [];
                         if (!Array.isArray(data[key].votedGroups)) data[key].votedGroups = [];
                         if (typeof data[key].updatedAt !== 'number') {
-                            data[key].updatedAt = Date.now();
+                            data[key].updatedAt = 0;
                         }
                     }
                 });
@@ -3531,8 +3531,6 @@ ${JSON.stringify(summaryData, null, 2)}
                     if (!data[`${tableKey}B`].data) data[`${tableKey}B`].data = sharedData;
                 }
             }
-            if (data._activeBroadcastHotq) fresh._activeBroadcastHotq = data._activeBroadcastHotq;
-            if (data._classHotqAiSynthesis) fresh._classHotqAiSynthesis = data._classHotqAiSynthesis;
             return data;
         }
 
@@ -3577,21 +3575,26 @@ ${JSON.stringify(summaryData, null, 2)}
                 }
 
                 // Teacher Explicit Clear Action
-                if (incomingG.clearedAt && incomingG.clearedAt > (localG.dataUpdatedAt || 0)) {
-                    localG.data = null;
-                    localG.chatLogs = [];
-                    localG.stage = 0;
-                    localG.clearedAt = incomingG.clearedAt;
-                    localG.updatedAt = incomingG.clearedAt;
-                    localG.dataUpdatedAt = 0;
+                const localActiveTime = Math.max(localG.dataUpdatedAt || 0, (localG.data || (localG.chatLogs && localG.chatLogs.length > 0)) ? (localG.updatedAt || 0) : 0);
+                if (incomingG.clearedAt && incomingG.clearedAt > localActiveTime) {
+                    const tNum = parseInt(gKey.replace('Group ', ''), 10) || 1;
+                    const sfx = getPairSuffix(gKey);
+                    const resetEntry = createDefaultGroupEntry(tNum, /A|B/.test(gKey) ? sfx : '');
+                    resetEntry.clearedAt = incomingG.clearedAt;
+                    resetEntry.updatedAt = incomingG.clearedAt;
+                    resetEntry.dataUpdatedAt = 0;
+                    localData[gKey] = resetEntry;
                     return;
                 }
+
+                const localClearTime = localG.clearedAt || 0;
+                const incomingTime = incomingG.dataUpdatedAt || incomingG.updatedAt || meta.timestamp || 0;
 
                 // 1. Experimental Timings ({ 50, 100, 150, 200 })
                 const hasIncomingData = !!(incomingG.data && typeof incomingG.data[50] === 'number');
                 const hasLocalData = !!(localG.data && typeof localG.data[50] === 'number');
 
-                if (hasIncomingData) {
+                if (hasIncomingData && incomingTime >= localClearTime) {
                     const incomingDataTime = incomingG.dataUpdatedAt || incomingG.updatedAt || meta.timestamp || 0;
                     const localDataTime = localG.dataUpdatedAt || localG.updatedAt || 0;
                     if (!hasLocalData || senderRole === gKey || incomingDataTime >= localDataTime) {
@@ -3600,19 +3603,25 @@ ${JSON.stringify(summaryData, null, 2)}
                     }
                 }
 
-                // 2. Socratic Chat Logs (Strict Student Sub-Group Isolation)
+                // 2. Socratic Chat Logs (Strict Student Sub-Group Isolation, allowing newer Teacher snapshots)
                 const incomingChat = Array.isArray(incomingG.chatLogs) ? incomingG.chatLogs : [];
                 const localChat = Array.isArray(localG.chatLogs) ? localG.chatLogs : [];
-                if (incomingChat.length > 0) {
-                    // Chat logs can only be overwritten if it is the sender's own sub-group or local has no chat
-                    if (localChat.length === 0 || senderRole === gKey) {
+                const incomingMsgTime = incomingG.updatedAt || meta.timestamp || 0;
+                if (incomingChat.length > 0 && incomingMsgTime >= localClearTime) {
+                    const isNewerTeacherSync = (senderRole === 'Teacher') && (
+                        incomingMsgTime >= (localG.updatedAt || 0) || incomingChat.length > localChat.length
+                    );
+                    if (localChat.length === 0 || senderRole === gKey || isNewerTeacherSync) {
                         localG.chatLogs = [...incomingChat];
                     }
                 }
 
                 // 3. Stage & Scientific Summaries
-                if (typeof incomingG.stage === 'number') {
-                    if (senderRole === gKey || senderRole === 'Teacher' || incomingG.stage >= (localG.stage || 0)) {
+                if (typeof incomingG.stage === 'number' && incomingMsgTime >= localClearTime) {
+                    const isNewerTeacherStage = (senderRole === 'Teacher') && (
+                        incomingMsgTime >= (localG.updatedAt || 0) || incomingG.stage >= (localG.stage || 0)
+                    );
+                    if (senderRole === gKey || isNewerTeacherStage || incomingG.stage >= (localG.stage || 0)) {
                         localG.stage = incomingG.stage;
                         if (incomingG.summaryEn) localG.summaryEn = incomingG.summaryEn;
                         if (incomingG.summaryZh) localG.summaryZh = incomingG.summaryZh;
@@ -3700,21 +3709,40 @@ ${JSON.stringify(summaryData, null, 2)}
                     localG.unlockedUpToStep = Math.max(localG.unlockedUpToStep || 1, incomingG.unlockedUpToStep);
                 }
 
-                localG.updatedAt = Math.max(localG.updatedAt || 0, incomingG.updatedAt || meta.timestamp || Date.now());
+                localG.updatedAt = Math.max(localG.updatedAt || 0, incomingG.updatedAt || meta.timestamp || 0);
             });
 
-            // Ensure table data is shared across sub-groups A and B
+            // Ensure table data is shared across sub-groups A and B (preferring most recently updated)
             for (let i = 1; i <= 8; i++) {
                 const tableKey = `Group ${i}`;
-                const sharedData = localData[tableKey]?.data || localData[`${tableKey}A`]?.data || localData[`${tableKey}B`]?.data;
-                if (sharedData) {
-                    if (!localData[tableKey].data) localData[tableKey].data = sharedData;
-                    if (!localData[`${tableKey}A`].data) localData[`${tableKey}A`].data = sharedData;
-                    if (!localData[`${tableKey}B`].data) localData[`${tableKey}B`].data = sharedData;
+                const candidates = [localData[tableKey], localData[`${tableKey}A`], localData[`${tableKey}B`]].filter(
+                    g => g && g.data && typeof g.data[50] === 'number'
+                );
+                if (candidates.length > 0) {
+                    candidates.sort((a, b) => (b.dataUpdatedAt || b.updatedAt || 0) - (a.dataUpdatedAt || a.updatedAt || 0));
+                    const best = candidates[0];
+                    const bestTime = best.dataUpdatedAt || best.updatedAt || Date.now();
+                    [tableKey, `${tableKey}A`, `${tableKey}B`].forEach(k => {
+                        const curTime = localData[k].dataUpdatedAt || 0;
+                        if ((!localData[k].data || bestTime > curTime) && bestTime >= (localData[k].clearedAt || 0)) {
+                            localData[k].data = { ...best.data };
+                            localData[k].dataUpdatedAt = bestTime;
+                        }
+                    });
                 }
             }
 
             // Global State Merge
+            if (incomingData._globalClearedAt) {
+                const gClear = incomingData._globalClearedAt;
+                if (!localData._activeBroadcastHotq || gClear > (localData._activeBroadcastHotq.timestamp || 0)) {
+                    delete localData._activeBroadcastHotq;
+                }
+                if (!localData._classHotqAiSynthesis || gClear > (localData._classHotqAiSynthesis.timestamp || 0)) {
+                    delete localData._classHotqAiSynthesis;
+                }
+                localData._globalClearedAt = Math.max(localData._globalClearedAt || 0, gClear);
+            }
             if (incomingData._activeBroadcastHotq) {
                 if (!localData._activeBroadcastHotq || (incomingData._activeBroadcastHotq.timestamp || 0) >= (localData._activeBroadcastHotq.timestamp || 0)) {
                     localData._activeBroadcastHotq = incomingData._activeBroadcastHotq;
@@ -4546,6 +4574,46 @@ ${JSON.stringify(summaryData, null, 2)}
             }
         }
 
+        function getCleanClassTopicPrefix(clsName) {
+            return `openclass_v4/${(clsName || currentClass || '1CL').replace(/\s+/g, '_')}`;
+        }
+
+        let _mqttUiRefreshTimer = null;
+        function scheduleSyncUIRefresh() {
+            if (_mqttUiRefreshTimer) clearTimeout(_mqttUiRefreshTimer);
+            _mqttUiRefreshTimer = setTimeout(() => {
+                _mqttUiRefreshTimer = null;
+                saveToStorage();
+                updateAllUI();
+                renderStudentChatHistory();
+                if (typeof renderStudentPeerReviewUI === 'function') renderStudentPeerReviewUI();
+                if (typeof renderStudentHotqStepUI === 'function') renderStudentHotqStepUI();
+                if (currentRole === 'Teacher' && typeof renderTeacherHotqAnswerWall === 'function') renderTeacherHotqAnswerWall();
+            }, 120);
+        }
+
+        function subscribeClassMqttTopics(clsName) {
+            if (!mqttClient || !isMqttConnected) return;
+            const prefix = getCleanClassTopicPrefix(clsName);
+            try {
+                mqttClient.subscribe(`${prefix}/sync`, { qos: 0 });
+                mqttClient.subscribe(`${prefix}/ai_settings`, { qos: 0 });
+                mqttClient.subscribe(`${prefix}/groups/+`, { qos: 0 });
+                mqttClient.subscribe(`${prefix}/global`, { qos: 0 });
+            } catch (e) {}
+        }
+
+        function unsubscribeClassMqttTopics(clsName) {
+            if (!mqttClient || !isMqttConnected || !clsName) return;
+            const prefix = getCleanClassTopicPrefix(clsName);
+            try {
+                mqttClient.unsubscribe(`${prefix}/sync`);
+                mqttClient.unsubscribe(`${prefix}/ai_settings`);
+                mqttClient.unsubscribe(`${prefix}/groups/+`);
+                mqttClient.unsubscribe(`${prefix}/global`);
+            } catch (e) {}
+        }
+
         function initRealtimeSync() {
             localBroadcastChannel.onmessage = (event) => {
                 if (event.data) {
@@ -4587,10 +4655,7 @@ ${JSON.stringify(summaryData, null, 2)}
                 mqttClient.on('connect', () => {
                     isMqttConnected = true;
                     updateSyncBadge(true, "Cloud Sync Active (EMQX)");
-                    const syncTopic = `openclass_v4/${currentClass.replace(/\s+/g, '_')}/sync`;
-                    const aiTopic = `openclass_v4/${currentClass.replace(/\s+/g, '_')}/ai_settings`;
-                    mqttClient.subscribe(syncTopic, { qos: 0 });
-                    mqttClient.subscribe(aiTopic, { qos: 0 });
+                    subscribeClassMqttTopics(currentClass);
 
                     // On-Connect Catch-up: Request latest data from online Teacher or peers!
                     requestClassSync();
@@ -4598,7 +4663,9 @@ ${JSON.stringify(summaryData, null, 2)}
 
                 mqttClient.on('message', (topic, message) => {
                     try {
-                        const parsed = JSON.parse(message.toString());
+                        const rawStr = message ? message.toString() : '';
+                        if (!rawStr) return;
+                        const parsed = JSON.parse(rawStr);
                         if (parsed && parsed.type === 'SYNC_AI_SETTINGS' && parsed.settings) {
                             if (parsed.settings.encKey) {
                                 const decKey = safeDeobfuscateKey(parsed.settings.encKey, 'RATE2026');
@@ -4613,6 +4680,23 @@ ${JSON.stringify(summaryData, null, 2)}
                             updateAiStatusUI();
                         } else if (parsed && parsed.type === 'REQUEST_SYNC_DATA' && parsed.class === currentClass) {
                             handleIncomingSyncRequest(parsed);
+                        } else if (parsed && parsed.type === 'SYNC_GROUP' && parsed.groupKey && parsed.entry && (!parsed.class || parsed.class === currentClass)) {
+                            classData = mergeClassData(classData, { [parsed.groupKey]: parsed.entry }, {
+                                senderRole: parsed.senderRole || '',
+                                groupUpdated: parsed.groupKey,
+                                timestamp: parsed.timestamp || Date.now()
+                            });
+                            scheduleSyncUIRefresh();
+                        } else if (parsed && parsed.type === 'SYNC_GLOBAL' && (!parsed.class || parsed.class === currentClass)) {
+                            classData = mergeClassData(classData, {
+                                _globalClearedAt: parsed._globalClearedAt || 0,
+                                _activeBroadcastHotq: parsed._activeBroadcastHotq || null,
+                                _classHotqAiSynthesis: parsed._classHotqAiSynthesis || null
+                            }, {
+                                senderRole: parsed.senderRole || 'Teacher',
+                                timestamp: parsed.timestamp || Date.now()
+                            });
+                            scheduleSyncUIRefresh();
                         } else if (parsed && parsed.payload && (!parsed.class || parsed.class === currentClass)) {
                             classData = mergeClassData(classData, parsed.payload, {
                                 senderRole: parsed.senderRole || '',
@@ -4662,15 +4746,16 @@ ${JSON.stringify(summaryData, null, 2)}
         function broadcastSync(options = {}) {
             saveToStorage();
             const now = Date.now();
-            if (classData && classData[currentRole]) {
-                classData[currentRole].updatedAt = now;
+            const effectiveSender = options.senderRole || currentRole;
+            if (classData && classData[effectiveSender]) {
+                classData[effectiveSender].updatedAt = now;
             }
-            const isStudentGroup = typeof currentRole === 'string' && currentRole.startsWith('Group ');
+            const isStudentGroup = typeof effectiveSender === 'string' && effectiveSender.startsWith('Group ');
             const payloadToSend = {
                 class: currentClass,
                 type: 'SYNC_DATA',
-                senderRole: currentRole,
-                groupUpdated: isStudentGroup ? currentRole : null,
+                senderRole: effectiveSender,
+                groupUpdated: isStudentGroup ? effectiveSender : null,
                 payload: classData,
                 timestamp: now,
                 ...options
@@ -4680,8 +4765,62 @@ ${JSON.stringify(summaryData, null, 2)}
             } catch (e) {}
             if (mqttClient && isMqttConnected) {
                 try {
-                    const topic = `openclass_v4/${currentClass.replace(/\s+/g, '_')}/sync`;
-                    mqttClient.publish(topic, JSON.stringify(payloadToSend), { qos: 0 });
+                    const prefix = getCleanClassTopicPrefix(currentClass);
+                    const fullJson = JSON.stringify(payloadToSend);
+                    if (fullJson.length < 60000) {
+                        mqttClient.publish(`${prefix}/sync`, fullJson, { qos: 0 });
+                    }
+
+                    // Per-group retained sync for reliable EMQX delivery even across late-joining browsers
+                    if (!options.isResponseToRequest) {
+                        const keysToRetain = new Set();
+                        if (isStudentGroup) {
+                            keysToRetain.add(effectiveSender);
+                            keysToRetain.add(getTableKey(effectiveSender));
+                        } else if (options.groupUpdated) {
+                            keysToRetain.add(options.groupUpdated);
+                            if (/^Group [1-8]$/.test(options.groupUpdated)) {
+                                keysToRetain.add(`${options.groupUpdated}A`);
+                                keysToRetain.add(`${options.groupUpdated}B`);
+                            }
+                        } else {
+                            for (let i = 1; i <= 8; i++) {
+                                [`Group ${i}`, `Group ${i}A`, `Group ${i}B`].forEach(k => {
+                                    const e = classData[k];
+                                    if (e && (e.data || e.stage > 0 || (e.chatLogs && e.chatLogs.length > 0) || e.hotqResponse?.submitted || e.peerReview?.submitted || e.clearedAt)) {
+                                        keysToRetain.add(k);
+                                    }
+                                });
+                            }
+                        }
+
+                        keysToRetain.forEach(k => {
+                            const entry = classData[k];
+                            if (!entry) return;
+                            const msg = JSON.stringify({
+                                class: currentClass,
+                                type: 'SYNC_GROUP',
+                                groupKey: k,
+                                senderRole: effectiveSender,
+                                entry: entry,
+                                timestamp: now
+                            });
+                            mqttClient.publish(`${prefix}/groups/${k.replace(/\s+/g, '_')}`, msg, { qos: 1, retain: true });
+                        });
+
+                        if (classData._activeBroadcastHotq || classData._classHotqAiSynthesis || options.isFullReset) {
+                            const globalMsg = JSON.stringify({
+                                class: currentClass,
+                                type: 'SYNC_GLOBAL',
+                                senderRole: effectiveSender,
+                                _globalClearedAt: options.isFullReset ? now : (classData._globalClearedAt || 0),
+                                _activeBroadcastHotq: classData._activeBroadcastHotq || null,
+                                _classHotqAiSynthesis: classData._classHotqAiSynthesis || null,
+                                timestamp: now
+                            });
+                            mqttClient.publish(`${prefix}/global`, globalMsg, { qos: 1, retain: true });
+                        }
+                    }
                 } catch (e) {}
             }
         }
@@ -4723,14 +4862,10 @@ ${JSON.stringify(summaryData, null, 2)}
 
             if (mqttClient && isMqttConnected) {
                 if (oldClass && oldClass !== currentClass) {
-                    const oldTopic = `openclass_v4/${oldClass.replace(/\s+/g, '_')}/sync`;
-                    try { mqttClient.unsubscribe(oldTopic); } catch(e) {}
+                    unsubscribeClassMqttTopics(oldClass);
                 }
-                const topic = `openclass_v4/${currentClass.replace(/\s+/g, '_')}/sync`;
-                try {
-                    mqttClient.subscribe(topic, { qos: 0 });
-                    requestClassSync();
-                } catch(e) {}
+                subscribeClassMqttTopics(currentClass);
+                requestClassSync();
             }
         }
 
@@ -6511,6 +6646,40 @@ ${JSON.stringify(summaryData, null, 2)}
         }
 
         // ================= TEACHER DASHBOARD & NON-DESTRUCTIVE AUTO-FILL =================
+        function populateSampleDialogueForEntry(entry, tableIndex, profile, nowTime) {
+            if (!entry) return false;
+            let updated = false;
+            entry.updatedAt = nowTime;
+            if (!entry.stage || entry.stage < 4) {
+                entry.stage = 4;
+                entry.summaryZh = profile.summaryZh;
+                entry.summaryEn = profile.summaryEn;
+                entry.strengthZh = profile.strengthZh;
+                entry.strengthEn = profile.strengthEn;
+                entry.growthZh = profile.growthZh;
+                entry.growthEn = profile.growthEn;
+                entry.focusTag = profile.focusTag;
+                entry.latestAnswer = profile.lastAnswer;
+                updated = true;
+            }
+            if (!Array.isArray(entry.chatLogs) || entry.chatLogs.length === 0) {
+                entry.chatLogs = [
+                    { sender: 'ai', en: dialogueStages[1].aiEnglish, zh: dialogueStages[1].aiChinese },
+                    { sender: 'user', en: dialogueStages[1].options[0].labelEn, zh: dialogueStages[1].options[0].labelZh },
+                    { sender: 'ai', en: dialogueStages[1].options[0].feedbackEn, zh: dialogueStages[1].options[0].feedbackZh },
+                    { sender: 'ai', en: dialogueStages[2].aiEnglish, zh: dialogueStages[2].aiChinese },
+                    {
+                        sender: 'user',
+                        en: (tableIndex === 1) ? "Class average prevents a single outlier (like a slow stopwatch) from misleading us!" : profile.lastAnswer,
+                        zh: (tableIndex === 1) ? "🔍 如果其中1組有離群值（如按慢碼錶），平均值能防止單一偏差誤導！" : profile.lastAnswer
+                    },
+                    { sender: 'ai', en: "Outstanding scientific thinking!", zh: "非常出色的科學探究思維！" }
+                ];
+                updated = true;
+            }
+            return updated;
+        }
+
         function executeNonDestructiveAutoFill() {
             const baselines = { 50: 120, 100: 78, 150: 48, 200: 30 };
             
@@ -6519,7 +6688,9 @@ ${JSON.stringify(summaryData, null, 2)}
                     summaryZh: "已理解水量反比關係並鎖定人手攪拌速率誤差。",
                     summaryEn: "Mastered relation & identified manual stirring error.",
                     strengthZh: "數據測量精準，能鎖定人手攪拌快慢不一為主要人為局限。",
+                    strengthEn: "Accurate measurement; pinpointed inconsistent manual stirring speed as the main human error.",
                     growthZh: "建議引導深入探討自動化恆速攪拌裝置之改進方案。",
+                    growthEn: "Guide students to propose an automated constant-speed stirring improvement.",
                     focusTag: "Stirring Speed / 攪拌速率不均",
                     lastAnswer: "Inconsistent manual stirring speed causes differences!"
                 },
@@ -6527,7 +6698,9 @@ ${JSON.stringify(summaryData, null, 2)}
                     summaryZh: "理解全班8組平均值能抵消單一組別的失誤與偏差。",
                     summaryEn: "Understands 8-group average cancels out individual outliers.",
                     strengthZh: "深刻理解大樣本平均值與實驗數據可靠性之正相關關係。",
+                    strengthEn: "Understands how averaging 8 groups cancels random outliers and raises reliability.",
                     growthZh: "建議深化討論若出現嚴重離群值是否需剔除並重做對照。",
+                    growthEn: "Discuss whether severe outliers should be excluded or retested before averaging.",
                     focusTag: "Class Average / 誤差抵消",
                     lastAnswer: "Calculating average reduces random errors & increases reliability!"
                 },
@@ -6535,7 +6708,9 @@ ${JSON.stringify(summaryData, null, 2)}
                     summaryZh: "指出碼錶按停之神經延遲及肉眼主觀判斷為隨機誤差。",
                     summaryEn: "Identified stopwatch delay and visual endpoint judgment.",
                     strengthZh: "敏銳洞悉計時器反應延遲與觀察主觀性，具科研素養。",
+                    strengthEn: "Spotted human stopwatch reaction delay and subjective visual endpoint judgment.",
                     growthZh: "建議嘗試構思光電濁度傳感器之客觀檢測方案。",
+                    growthEn: "Prompt students to design an objective turbidity sensor endpoint check.",
                     focusTag: "Reaction Delay / 碼錶反應延遲",
                     lastAnswer: "Human stopwatch reaction delay causes differences."
                 },
@@ -6543,17 +6718,23 @@ ${JSON.stringify(summaryData, null, 2)}
                     summaryZh: "提出以磁力攪拌器替代人手操作的工程改進方案。",
                     summaryEn: "Proposed magnetic stirrer to eliminate manual human errors.",
                     strengthZh: "具備優異的 STEM 工程設計與自動化設備改進思維。",
+                    strengthEn: "Strong STEM engineering mindset proposing a constant-speed magnetic stirrer.",
                     growthZh: "建議將工程思路落實到實驗控制變因的精確度量化。",
+                    growthEn: "Connect the engineering redesign to quantifying control-variable precision.",
                     focusTag: "STEM Engineering / 工程自動化改進",
                     lastAnswer: "Use magnetic stirrer with constant speed!"
                 }
             ];
 
             let filledCount = 0;
+            let filledPairsCount = 0;
+            const nowTime = Date.now();
 
-            for(let i=1; i<=8; i++) {
+            for (let i = 1; i <= 8; i++) {
                 const gKey = `Group ${i}`;
-                // STRICT NON-DESTRUCTIVE CHECK
+                if (!classData[gKey]) classData[gKey] = createDefaultGroupEntry(i);
+
+                // STRICT NON-DESTRUCTIVE CHECK for table timings
                 if (!classData[gKey].data) {
                     filledCount++;
                     let j50 = Math.round(baselines[50] + (Math.random() * 18 - 9));
@@ -6566,39 +6747,32 @@ ${JSON.stringify(summaryData, null, 2)}
                         j50 = 160; j100 = 110; j150 = 90; j200 = 120;
                     }
 
-                    const nowTime = Date.now();
                     classData[gKey].data = { 50: j50, 100: j100, 150: j150, 200: j200 };
                     classData[gKey].dataUpdatedAt = nowTime;
-                    classData[gKey].updatedAt = nowTime;
-                    classData[gKey].stage = 4;
-                    
-                    const profile = sampleProfiles[(i - 1) % sampleProfiles.length];
-                    classData[gKey].summaryZh = profile.summaryZh;
-                    classData[gKey].summaryEn = profile.summaryEn;
-                    classData[gKey].strengthZh = profile.strengthZh;
-                    classData[gKey].growthZh = profile.growthZh;
-                    classData[gKey].focusTag = profile.focusTag;
-                    classData[gKey].latestAnswer = profile.lastAnswer;
-
-                    if (classData[gKey].chatLogs.length === 0) {
-                        classData[gKey].chatLogs.push({ sender: 'ai', en: dialogueStages[1].aiEnglish, zh: dialogueStages[1].aiChinese });
-                        classData[gKey].chatLogs.push({ sender: 'user', en: dialogueStages[1].options[0].labelEn, zh: dialogueStages[1].options[0].labelZh });
-                        classData[gKey].chatLogs.push({ sender: 'ai', en: dialogueStages[1].options[0].feedbackEn, zh: dialogueStages[1].options[0].feedbackZh });
-                        classData[gKey].chatLogs.push({ sender: 'ai', en: dialogueStages[2].aiEnglish, zh: dialogueStages[2].aiChinese });
-                        
-                        // Seed Group 1 error quote matching screenshot
-                        const userQuote = (i === 1) 
-                            ? "🔍 如果其中1組有離群值（如按慢碼錶），平均值能防止單一偏差誤導！" 
-                            : profile.lastAnswer;
-                        classData[gKey].chatLogs.push({ sender: 'user', en: userQuote, zh: userQuote });
-                        classData[gKey].chatLogs.push({ sender: 'ai', en: "Outstanding scientific thinking!", zh: "非常出色的科學探究思維！" });
-                    }
                 }
+
+                const tableProfile = sampleProfiles[(i - 1) % sampleProfiles.length];
+                populateSampleDialogueForEntry(classData[gKey], i, tableProfile, nowTime);
+
+                // Also populate Pair A and Pair B sub-groups when empty (teacher grid renders Group iA / Group iB)
+                ['A', 'B'].forEach((suffix, sIdx) => {
+                    const pairKey = `Group ${i}${suffix}`;
+                    if (!classData[pairKey]) classData[pairKey] = createDefaultGroupEntry(i, suffix);
+                    const pairG = classData[pairKey];
+                    if (!pairG.data) {
+                        pairG.data = { ...classData[gKey].data };
+                        pairG.dataUpdatedAt = classData[gKey].dataUpdatedAt || nowTime;
+                    }
+                    const pairProfile = sampleProfiles[(i - 1 + sIdx) % sampleProfiles.length];
+                    if (populateSampleDialogueForEntry(pairG, i, pairProfile, nowTime)) {
+                        filledPairsCount++;
+                    }
+                });
             }
 
             broadcastSync({ senderRole: 'Teacher' });
             updateAllUI();
-            alert(`✅ 非破壞性 Auto-fill 完成！已保留所有已提交組別數據，共為 ${filledCount} 個未填寫小組填補合理的模擬數據。`);
+            alert(`✅ 非破壞性 Auto-fill 完成！已保留所有已提交組別數據，共為 ${filledCount} 組實驗秒數與 ${filledPairsCount} 對學生對話補齊模擬數據。`);
         }
 
         function clearSelectedGroupData() {
@@ -6612,46 +6786,28 @@ ${JSON.stringify(summaryData, null, 2)}
             if (confirm(`⚠️ 確定要單獨清空「${targetGroup}」的所有數據（實驗秒數、對話記錄與反思卡）嗎？\n此操作不會影響其他小組。`)) {
                 if (!classData) classData = initClassDataStructure();
                 const nowTime = Date.now();
-                classData[targetGroup] = {
-                    data: null,
-                    dataUpdatedAt: 0,
-                    clearedAt: nowTime,
-                    updatedAt: nowTime,
-                    chatLogs: [],
-                    stage: 0,
-                    summaryEn: "Awaiting experiment data submission...",
-                    summaryZh: "尚未上傳實驗數據...",
-                    latestAnswer: "No responses yet",
-                    strengthEn: "Ready to explore",
-                    strengthZh: "準備開始探究，已準備好各水量數據測量",
-                    growthEn: "Pending evaluation",
-                    growthZh: "待評估，建議引導觀察水量與溶解秒數之變化",
-                    focusTag: "Stirring Speed",
-                    peerReview: {
-                        targetGroup: `Group ${(parseInt(targetGroup.replace('Group ', '')) % 8) + 1}`,
-                        assignedReviewer: `Group ${parseInt(targetGroup.replace('Group ', '')) === 1 ? 8 : parseInt(targetGroup.replace('Group ', '')) - 1}`,
-                        sparkTags: [],
-                        comment: "",
-                        teacherDebrief: "",
-                        submitted: false
-                    },
-                    hotqResponse: {
-                        hotqId: "priority_1",
-                        titleEn: "",
-                        titleZh: "",
-                        answer: "",
-                        submitted: false,
-                        timestamp: 0
-                    }
-                };
+                const tableNum = parseInt(targetGroup.replace('Group ', ''), 10) || 1;
+                const keysToReset = /^Group\s*[1-8]$/.test(targetGroup)
+                    ? [`Group ${tableNum}`, `Group ${tableNum}A`, `Group ${tableNum}B`]
+                    : [targetGroup];
+
+                keysToReset.forEach(k => {
+                    const suffixMatch = k.match(/([AB])$/);
+                    const entry = createDefaultGroupEntry(tableNum, suffixMatch ? suffixMatch[1] : '');
+                    entry.dataUpdatedAt = 0;
+                    entry.clearedAt = nowTime;
+                    entry.updatedAt = nowTime;
+                    classData[k] = entry;
+                });
+
                 broadcastSync({ senderRole: 'Teacher', groupUpdated: targetGroup });
                 updateAllUI();
                 updateTaskGatingUI();
-                if (currentRole === targetGroup) {
+                if (keysToReset.includes(currentRole)) {
                     renderStudentChatHistory();
                     renderStudentOptions();
                 }
-                alert(`🧹 已成功清空「${targetGroup}」的數據！`);
+                alert(`🧹 已成功清空「${targetGroup}」及其配對子組的數據！`);
             }
         }
 
@@ -6660,9 +6816,13 @@ ${JSON.stringify(summaryData, null, 2)}
                 const fresh = initClassDataStructure();
                 const nowTime = Date.now();
                 for (let i = 1; i <= 8; i++) {
-                    fresh[`Group ${i}`].clearedAt = nowTime;
-                    fresh[`Group ${i}`].updatedAt = nowTime;
+                    [`Group ${i}`, `Group ${i}A`, `Group ${i}B`].forEach(k => {
+                        fresh[k].dataUpdatedAt = 0;
+                        fresh[k].clearedAt = nowTime;
+                        fresh[k].updatedAt = nowTime;
+                    });
                 }
+                fresh._globalClearedAt = nowTime;
                 classData = fresh;
                 broadcastSync({ senderRole: 'Teacher', isFullReset: true });
                 updateAllUI();
@@ -6674,29 +6834,47 @@ ${JSON.stringify(summaryData, null, 2)}
         function renderTeacherDashboardUI() {
             let submittedCount = 0;
             let totalTurns = 0;
+            let totalStages = 0;
+            let activeUnitCount = 0;
             const focusTally = {};
 
-            for(let i=1; i<=8; i++) {
-                const g = classData[`Group ${i}`];
-                if (g.data) submittedCount++;
-                totalTurns += g.chatLogs.length;
-                if (g.focusTag) {
-                    focusTally[g.focusTag] = (focusTally[g.focusTag] || 0) + 1;
+            for (let i = 1; i <= 8; i++) {
+                const tableG = classData[`Group ${i}`];
+                const pairA = classData[`Group ${i}A`];
+                const pairB = classData[`Group ${i}B`];
+
+                if (tableG?.data || pairA?.data || pairB?.data) submittedCount++;
+
+                const pairTurns = (pairA?.chatLogs?.length || 0) + (pairB?.chatLogs?.length || 0);
+                const tableTurns = tableG?.chatLogs?.length || 0;
+                totalTurns += (pairTurns > 0) ? pairTurns : tableTurns;
+
+                const activePairs = [pairA, pairB].filter(p => p && ((p.stage || 0) > 0 || (p.chatLogs && p.chatLogs.length > 0)));
+                if (activePairs.length > 0) {
+                    activePairs.forEach(p => {
+                        totalStages += (p.stage || 0);
+                        activeUnitCount++;
+                        if (p.focusTag) focusTally[p.focusTag] = (focusTally[p.focusTag] || 0) + 1;
+                    });
+                } else {
+                    totalStages += (tableG?.stage || 0);
+                    activeUnitCount++;
+                    if (tableG?.focusTag) focusTally[tableG.focusTag] = (focusTally[tableG.focusTag] || 0) + 1;
                 }
             }
 
             // Stats
             document.getElementById('teacherStatSubmitted').innerHTML = `${submittedCount} / 8 <span class="text-xs text-slate-400 font-normal">Groups</span>`;
-            document.getElementById('teacherStatTurns').innerHTML = `${Math.round(totalTurns / 8)} <span class="text-xs text-slate-400 font-normal">turns</span>`;
-            
-            let totalStages = 0;
-            for(let i=1; i<=8; i++) totalStages += (classData[`Group ${i}`].stage || 0);
-            const awareness = Math.min(100, Math.round((totalStages / 32) * 100));
+            const avgTurnsDivisor = Math.max(8, activeUnitCount);
+            document.getElementById('teacherStatTurns').innerHTML = `${Math.round(totalTurns / avgTurnsDivisor)} <span class="text-xs text-slate-400 font-normal">turns</span>`;
+
+            const maxStageDenominator = Math.max(32, activeUnitCount * 4);
+            const awareness = Math.min(100, Math.round((totalStages / maxStageDenominator) * 100));
             document.getElementById('teacherStatAwareness').innerText = `${awareness}%`;
 
             let topFocus = "Stirring Speed / 攪拌不均勻";
             let maxCount = 0;
-            for(const [tag, cnt] of Object.entries(focusTally)) {
+            for (const [tag, cnt] of Object.entries(focusTally)) {
                 if (cnt > maxCount) {
                     maxCount = cnt;
                     topFocus = tag;
@@ -6709,6 +6887,9 @@ ${JSON.stringify(summaryData, null, 2)}
             updateAiConfigFormUI();
             updateTokenMonitorUI();
             updateAiStatusUI();
+            if (typeof renderTeacherHotqAnswerWall === 'function') {
+                renderTeacherHotqAnswerWall();
+            }
             if (typeof renderPeerReviewMatrixGrid === 'function') {
                 renderPeerReviewMatrixGrid();
             }

@@ -892,6 +892,12 @@
                             <i data-lucide="sparkles" class="w-4 h-4"></i>
                             <span>Auto-fill Unsubmitted Groups (Mock Data) / 補齊未提交組別數據</span>
                         </button>
+                        <button onclick="load1CLDemoTraces(true)"
+                            class="bg-gradient-to-r from-emerald-600 to-indigo-600 hover:from-emerald-500 hover:to-indigo-500 active:scale-95 text-white font-bold px-3.5 py-2.5 rounded-xl text-xs shadow-lg transition flex items-center gap-1.5 border border-white/20"
+                            title="Load full 8-group (16-pair) 1CL simulated student dataset & dialogues">
+                            <i data-lucide="database" class="w-4 h-4"></i>
+                            <span>載入 1CL 模擬數據 (8組16對)</span>
+                        </button>
                         <!-- Clear Specific Group or All Class Data -->
                         <div class="flex items-center gap-1.5 bg-rose-950/40 p-1 rounded-xl border border-rose-500/30">
                             <select id="teacherResetGroupSelect" class="bg-slate-900/90 text-rose-200 text-xs px-2 py-1.5 rounded-lg border border-rose-500/40 focus:outline-none focus:ring-1 focus:ring-rose-400">
@@ -3588,14 +3594,14 @@ ${JSON.stringify(summaryData, null, 2)}
                 }
 
                 const localClearTime = localG.clearedAt || 0;
-                const incomingTime = incomingG.dataUpdatedAt || incomingG.updatedAt || meta.timestamp || 0;
+                const incomingTime = incomingG.dataUpdatedAt || incomingG.updatedAt || (senderRole === gKey ? (meta.timestamp || 0) : 0);
 
                 // 1. Experimental Timings ({ 50, 100, 150, 200 })
                 const hasIncomingData = !!(incomingG.data && typeof incomingG.data[50] === 'number');
                 const hasLocalData = !!(localG.data && typeof localG.data[50] === 'number');
 
                 if (hasIncomingData && incomingTime >= localClearTime) {
-                    const incomingDataTime = incomingG.dataUpdatedAt || incomingG.updatedAt || meta.timestamp || 0;
+                    const incomingDataTime = incomingG.dataUpdatedAt || incomingG.updatedAt || (senderRole === gKey ? (meta.timestamp || 0) : 0);
                     const localDataTime = localG.dataUpdatedAt || localG.updatedAt || 0;
                     if (!hasLocalData || senderRole === gKey || incomingDataTime >= localDataTime) {
                         localG.data = { ...incomingG.data };
@@ -4464,17 +4470,91 @@ ${JSON.stringify(summaryData, null, 2)}
         }
 
         function loadFromStorage() {
+            const fresh = initClassDataStructure();
             const raw = localStorage.getItem(getStorageKey());
             if (raw) {
                 try {
                     const parsed = JSON.parse(raw);
-                    classData = mergeClassData(classData, parsed);
+                    classData = mergeClassData(fresh, parsed);
                 } catch(e) {
                     console.warn("Storage parse error, resetting...", e);
-                    classData = ensureClassDataStructure(classData);
+                    classData = fresh;
                 }
             } else {
-                classData = ensureClassDataStructure(classData);
+                classData = fresh;
+            }
+        }
+
+        let _isLoading1CLDemo = false;
+        async function load1CLDemoTraces(forceOverwrite = false) {
+            if (_isLoading1CLDemo) return;
+            if (!forceOverwrite) {
+                if (currentClass !== '1CL') return;
+                if (localStorage.getItem('openclass_1cl_cleared') === 'true' || (classData && classData._globalClearedAt > 0)) return;
+                let completedPairs = 0;
+                for (let i = 1; i <= 8; i++) {
+                    ['A', 'B'].forEach(sfx => {
+                        const p = classData[`Group ${i}${sfx}`];
+                        if (p && p.stage >= 4 && Array.isArray(p.chatLogs) && p.chatLogs.length > 0) completedPairs++;
+                    });
+                }
+                if (completedPairs >= 4) return;
+            }
+            _isLoading1CLDemo = true;
+            try {
+                const res = await fetch('./1cl_demo_traces.json?v=' + Math.floor(Date.now() / 60000));
+                if (!res.ok) return;
+                const demoRaw = await res.json();
+                if (!demoRaw || typeof demoRaw !== 'object') return;
+                const now = Date.now();
+                const normalized = ensureClassDataStructure(demoRaw);
+                for (let i = 1; i <= 8; i++) {
+                    [`Group ${i}`, `Group ${i}A`, `Group ${i}B`].forEach(k => {
+                        const e = normalized[k];
+                        if (!e) return;
+                        if (e.data) e.dataUpdatedAt = now;
+                        e.updatedAt = now;
+                        delete e.clearedAt;
+                        if (e.hotqResponse && e.hotqResponse.submitted) e.hotqResponse.timestamp = now;
+                        if (e.peerReview && e.peerReview.submitted) e.peerReview.submittedAt = now;
+                        if (e.reflection && (e.reflection.stillWonder || e.reflection.nowIThink)) e.reflection.timestamp = now;
+                    });
+                }
+                if (demoRaw._activeBroadcastHotq) {
+                    normalized._activeBroadcastHotq = { ...demoRaw._activeBroadcastHotq, timestamp: now };
+                }
+                if (demoRaw._classHotqAiSynthesis) {
+                    normalized._classHotqAiSynthesis = { ...demoRaw._classHotqAiSynthesis, timestamp: now };
+                }
+                delete normalized._globalClearedAt;
+                normalized._demoHydratedAt = now;
+
+                if (forceOverwrite && currentClass !== '1CL') {
+                    currentClass = '1CL';
+                    localStorage.setItem('openclass_current_class', '1CL');
+                    const classInput = document.getElementById('classInput');
+                    if (classInput) classInput.value = '1CL';
+                    const teacherBadge = document.getElementById('teacherClassBadge');
+                    if (teacherBadge) teacherBadge.innerText = '1CL';
+                }
+
+                localStorage.removeItem('openclass_1cl_cleared');
+                classData = normalized;
+                saveToStorage();
+                updateAllUI();
+                renderStudentChatHistory();
+                if (typeof renderTeacherHotqAnswerWall === 'function') renderTeacherHotqAnswerWall();
+                if (typeof renderPeerReviewMatrixGrid === 'function') renderPeerReviewMatrixGrid();
+                if (typeof renderStudentPeerReviewUI === 'function') renderStudentPeerReviewUI();
+                if (typeof renderStudentHotqStepUI === 'function') renderStudentHotqStepUI();
+                if (forceOverwrite) {
+                    broadcastSync({ senderRole: 'Teacher' });
+                    alert('✅ 已載入 1CL 全班 8 組（16 對學生）完整模擬數據與對話紀錄！');
+                }
+            } catch (e) {
+                console.warn('Demo trace hydration failed:', e);
+            } finally {
+                _isLoading1CLDemo = false;
             }
         }
 
@@ -4771,30 +4851,30 @@ ${JSON.stringify(summaryData, null, 2)}
                         mqttClient.publish(`${prefix}/sync`, fullJson, { qos: 0 });
                     }
 
-                    // Per-group retained sync for reliable EMQX delivery even across late-joining browsers
+                    // Per-group live sync over MQTT (retain disabled on public EMQX broker to avoid partial topic eviction)
                     if (!options.isResponseToRequest) {
-                        const keysToRetain = new Set();
+                        const keysToPublish = new Set();
                         if (isStudentGroup) {
-                            keysToRetain.add(effectiveSender);
-                            keysToRetain.add(getTableKey(effectiveSender));
+                            keysToPublish.add(effectiveSender);
+                            keysToPublish.add(getTableKey(effectiveSender));
                         } else if (options.groupUpdated) {
-                            keysToRetain.add(options.groupUpdated);
+                            keysToPublish.add(options.groupUpdated);
                             if (/^Group [1-8]$/.test(options.groupUpdated)) {
-                                keysToRetain.add(`${options.groupUpdated}A`);
-                                keysToRetain.add(`${options.groupUpdated}B`);
+                                keysToPublish.add(`${options.groupUpdated}A`);
+                                keysToPublish.add(`${options.groupUpdated}B`);
                             }
                         } else {
                             for (let i = 1; i <= 8; i++) {
                                 [`Group ${i}`, `Group ${i}A`, `Group ${i}B`].forEach(k => {
                                     const e = classData[k];
                                     if (e && (e.data || e.stage > 0 || (e.chatLogs && e.chatLogs.length > 0) || e.hotqResponse?.submitted || e.peerReview?.submitted || e.clearedAt)) {
-                                        keysToRetain.add(k);
+                                        keysToPublish.add(k);
                                     }
                                 });
                             }
                         }
 
-                        keysToRetain.forEach(k => {
+                        keysToPublish.forEach(k => {
                             const entry = classData[k];
                             if (!entry) return;
                             const msg = JSON.stringify({
@@ -4805,7 +4885,7 @@ ${JSON.stringify(summaryData, null, 2)}
                                 entry: entry,
                                 timestamp: now
                             });
-                            mqttClient.publish(`${prefix}/groups/${k.replace(/\s+/g, '_')}`, msg, { qos: 1, retain: true });
+                            mqttClient.publish(`${prefix}/groups/${k.replace(/\s+/g, '_')}`, msg, { qos: 0, retain: false });
                         });
 
                         if (classData._activeBroadcastHotq || classData._classHotqAiSynthesis || options.isFullReset) {
@@ -4818,7 +4898,7 @@ ${JSON.stringify(summaryData, null, 2)}
                                 _classHotqAiSynthesis: classData._classHotqAiSynthesis || null,
                                 timestamp: now
                             });
-                            mqttClient.publish(`${prefix}/global`, globalMsg, { qos: 1, retain: true });
+                            mqttClient.publish(`${prefix}/global`, globalMsg, { qos: 0, retain: false });
                         }
                     }
                 } catch (e) {}
@@ -4859,6 +4939,7 @@ ${JSON.stringify(summaryData, null, 2)}
             if (typeof renderTeacherHotqAnswerWall === 'function') renderTeacherHotqAnswerWall();
             if (typeof renderStudentPeerReviewUI === 'function') renderStudentPeerReviewUI();
             if (typeof renderStudentHotqStepUI === 'function') renderStudentHotqStepUI();
+            if (currentClass === '1CL') load1CLDemoTraces(false);
 
             if (mqttClient && isMqttConnected) {
                 if (oldClass && oldClass !== currentClass) {
@@ -6823,6 +6904,9 @@ ${JSON.stringify(summaryData, null, 2)}
                     });
                 }
                 fresh._globalClearedAt = nowTime;
+                if (currentClass === '1CL') {
+                    localStorage.setItem('openclass_1cl_cleared', 'true');
+                }
                 classData = fresh;
                 broadcastSync({ senderRole: 'Teacher', isFullReset: true });
                 updateAllUI();
@@ -10746,6 +10830,7 @@ ${JSON.stringify(summaryData, null, 2)}
             renderStudentChatHistory();
             updateAllUI();
             updateDynamicDiscussionPrompts();
+            load1CLDemoTraces(false);
             if (typeof initMolecularSimulator === 'function') {
                 initMolecularSimulator();
             }
